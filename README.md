@@ -1,122 +1,146 @@
-# NOJ資安 Write-up：未授權存取 /ranking 造成資料外洩
+# NOJ Security Write-up
 
-## 摘要
-- 漏洞類型：存取控制失效（Broken Access Control）
-- 影響端點：`GET /ranking`（或 `/ranking/`）
-- 驗證狀態：未登入、未驗證權限即可存取
-- 影響結果：可列舉全站使用者資料與角色資訊
-- 嚴重度：中（資料外洩 + 使用者枚舉）
+Two access-control findings in Normal OJ, the online judge used by NTNU's computer science courses. I found them while working on the sandbox and back end as part of the 2025 Software Engineering course team.
 
-## 背景
-系統提供排行榜 API 以回傳使用者解題與提交統計，但該端點未做身份驗證與權限控管，導致任何人可直接存取並取得完整使用者列表。
+Traditional Chinese version: [README.zh-TW.md](README.zh-TW.md)
 
-## 影響範圍與外洩資料
-該端點回傳 `engine.User.objects()` 的全量資料，包含：
+1. [Unauthenticated access to `/ranking` exposes all user records](#1-unauthenticated-access-to-ranking-exposes-all-user-records)
+2. [Homework management routes (`/homeworks/new`, `/edit`, `/stats`)](#2-homework-management-routes-homeworksnew-edit-stats)
+
+---
+
+## 1. Unauthenticated access to `/ranking` exposes all user records
+
+### Summary
+
+- Vulnerability class: broken access control
+- Affected endpoint: `GET /ranking` (or `/ranking/`)
+- Authentication required: none; the endpoint checks neither login nor role
+- Impact: anyone can enumerate every user on the site along with their role
+- Severity: medium (data exposure and user enumeration)
+
+### Background
+
+The ranking API returns each user's solved-problem and submission counts. The endpoint has no authentication or authorization check, so anyone can request it and get the complete user list.
+
+### Exposed data
+
+The endpoint returns the full result of `engine.User.objects()`, including:
+
 - `user.username`
 - `user.displayedName`
-- `user.md5`（由 email 產生的 md5）
-- `user.role`（0=ADMIN, 1=TEACHER, 2=STUDENT, 3=TA）
+- `user.md5` (an MD5 hash of the user's email)
+- `user.role` (0 = admin, 1 = teacher, 2 = student, 3 = TA)
 - `ACProblem`, `ACSubmission`, `Submission`
 
-## 重現步驟（PoC）
-1. 對 `https://api.noj.tw/ranking` 送出 `GET` 請求
-2. 不需提供 token / cookie
-3. 回傳包含完整使用者資料的 `data` 陣列
+### Proof of concept
 
-範例回應（節錄）：
+1. Send `GET https://api.noj.tw/ranking`.
+2. Provide no token or cookie.
+3. The response contains a `data` array with every user's record.
 
-![alt text](image-5.png)
+Sample response (excerpt; usernames, which are student IDs, and hashes are pixelated here):
 
+![Raw JSON from api.noj.tw/ranking listing user records, with usernames and MD5 values pixelated](image-5.png)
 
-## 根因分析
-- `/ranking` 端點未加登入或角色驗證
-- 直接回傳 `engine.User.objects()`，等同暴露全站使用者資料
-- `user.info` 包含 `md5` 與 `role` 等敏感欄位
-- `md5` 為 email 的 md5，未加鹽，可被字典/規則推回
+### Root cause
 
-## 風險與可能影響
-- 使用者名單與角色可被枚舉，利於針對管理員/教師的社工或釣魚攻擊
-- `md5` 可被用於推回 email 或跨站識別
-- 可推測使用者活躍度與學習狀態
+- `/ranking` has no login or role check.
+- It returns `engine.User.objects()` directly, which exposes every user on the site.
+- `user.info` includes sensitive fields such as `md5` and `role`.
+- `md5` is an unsalted MD5 of the email address, so it can be reversed with dictionaries or guessed patterns.
 
-## 修補建議
-1. **限制存取**：為 `/ranking` 加入登入與角色限制（或僅回傳去識別化排行）
-2. **最小化回傳資料**：移除 `md5`、`role` 等敏感欄位
-3. **加入分頁與速率限制**：降低大量爬取風險
-4. **補測試**：確保匿名存取時回傳 401/403 或 404
+### Risk
 
-## 程式碼佐證（NOJ Repo 內可見）
-- `Back-End/model/ranking.py`：未做驗證即可回傳資料
-- `Back-End/mongo/engine.py`：`User.info` 含 `md5` 與 `role`
-- `Back-End/mongo/user.py`：`md5` 由 email 產生
+- The user list and roles can be enumerated, which helps targeted social engineering or phishing against admins and teachers.
+- `md5` can be used to recover email addresses or to link the same person across sites.
+- Submission counts reveal how active each user is and how far along they are in the course.
 
+### Recommended fixes
 
-# NOJ 資安 Write-up：作業管理操作（/homeworks/new /edit /stats）風險
+1. Restrict access: require login and an appropriate role for `/ranking`, or return only a de-identified ranking.
+2. Minimize the response: drop `md5`, `role` and other sensitive fields.
+3. Add pagination and rate limiting to make bulk scraping harder.
+4. Add tests that anonymous requests get 401/403 or 404.
 
-## 摘要
-- 漏洞類型：存取控制不足／資訊過度揭露／破壞性操作風險
-- 影響路徑：`/course/<course>/homeworks/new`、`/course/<course>/homeworks/<id>/edit`、`/course/<course>/homeworks/<id>/stats`
-- 驗證狀態：需登入；若學生可直接操作上述路由，代表權限管控不足或僅前端限制
-- 影響結果：可新增/刪除作業、取得題目清單、讀取全班統計與使用者資訊
-- 嚴重度：中～高（視是否能修改/刪除作業而定）
+### Evidence in the NOJ repository
 
-## 背景
-作業管理 UI 路由位於 `new-front-end/src/pages/course/[name]/homeworks/*`。  
-新增/編輯/刪除作業由 `/homework` API 負責，統計頁面會呼叫 `/course/<course>/scoreboard`。  
-若學生可直接進入 `/homeworks/new`、`/homeworks/<id>/edit` 或 `.../stats`，即存在權限繞過或資訊外洩問題。
+- `Back-End/model/ranking.py`: returns data without any check
+- `Back-End/mongo/engine.py`: `User.info` contains `md5` and `role`
+- `Back-End/mongo/user.py`: `md5` is derived from the email
 
-## 影響範圍與可取得資料
+---
+
+## 2. Homework management routes (`/homeworks/new`, `/edit`, `/stats`)
+
+### Summary
+
+- Vulnerability class: insufficient access control, excessive data exposure, risk of destructive operations
+- Affected routes: `/course/<course>/homeworks/new`, `/course/<course>/homeworks/<id>/edit`, `/course/<course>/homeworks/<id>/stats`
+- Authentication required: login; if a student can use these routes directly, access control is missing or enforced only in the front end
+- Impact: creating or deleting homework, reading the course's problem list, and reading class-wide statistics and user information
+- Severity: medium to high (depending on whether homework can actually be modified or deleted)
+
+### Background
+
+The homework management pages live under `new-front-end/src/pages/course/[name]/homeworks/*`. Creating, editing and deleting homework goes through the `/homework` API, and the statistics page calls `/course/<course>/scoreboard`. If a student can open `/homeworks/new`, `/homeworks/<id>/edit` or `.../stats` directly, the system has an authorization bypass or an information leak.
+
+### What can be reached
+
 - `/course/<course>/homeworks/new`
-  - 可呼叫 `POST /homework` 新增作業（若後端未擋）
-  - 會請求 `GET /problem?course=<course>` 取得題目清單
-![alt text](image-7.png)
+  - can call `POST /homework` to create homework (if the back end does not block it)
+  - requests `GET /problem?course=<course>` to load the problem list
+
+![The New Homework form on noj.tw](image-7.png)
 
 - `/course/<course>/homeworks/<id>/edit`
-  - 可呼叫 `PUT /homework/<id>` 修改作業
-  - 可呼叫 `DELETE /homework/<id>` 刪除作業
-  - 會請求 `GET /problem?course=<course>` 取得題目清單
+  - can call `PUT /homework/<id>` to modify homework
+  - can call `DELETE /homework/<id>` to delete homework
+  - requests `GET /problem?course=<course>` to load the problem list
 
-  ![alt text](image-8.png)
-  ![alt text](image-9.png)
-  ![alt text](image-10.png)
+![The Edit Homework page for Homework 2 with the Delete button available](image-8.png)
+![The Edit Homework page for Homework 0](image-9.png)
+![The problem drop-down on the Edit Homework page listing the course's problems](image-10.png)
 
 - `/course/<course>/homeworks/<id>/stats`
-  - 呼叫 `GET /course/<course>/scoreboard?pids=...&start=...&end=...`
-  - 回傳 `user.info`（含 `md5`、`role`）與各題成績
+  - calls `GET /course/<course>/scoreboard?pids=...&start=...&end=...`
+  - returns `user.info` (including `md5` and `role`) and per-problem scores
 
-## 重現步驟（PoC）
-1. 以學生帳號登入
-2. 直接開啟 `/course/<course>/homeworks/new`
-3. 觀察是否可呼叫 `POST /homework` 建立作業
-4. 開啟 `/course/<course>/homeworks/<id>/edit`，嘗試 `PUT/DELETE /homework/<id>`
-5. 開啟 `/course/<course>/homeworks/<id>/stats`，取得 scoreboard 與使用者資訊
-![alt text](image-7.png)
+### Proof of concept
 
+1. Log in with a student account.
+2. Open `/course/<course>/homeworks/new` directly.
+3. Check whether `POST /homework` can create homework.
+4. Open `/course/<course>/homeworks/<id>/edit` and try `PUT` and `DELETE /homework/<id>`.
+5. Open `/course/<course>/homeworks/<id>/stats` and read the scoreboard and user information.
 
+### Root cause
 
-## 根因分析
-- 作業管理頁面主要靠前端角色檢查；若後端權限檢查缺失或未同步部署，學生可直接呼叫 API。
-- `/problem?course=<course>` 僅需登入即可取得該課題目清單（依問題上線狀態過濾）。
-- scoreboard 回傳 `User.info`，包含 `md5`、`role` 等不必要欄位，且 `pids` 可被任意指定。
+- The homework management pages rely mainly on role checks in the front end. If the back-end checks are missing or not deployed in sync, students can call the API directly.
+- `/problem?course=<course>` only requires login to return the course's problem list (filtered by each problem's visibility status).
+- The scoreboard returns `User.info`, which includes unnecessary fields such as `md5` and `role`, and accepts any `pids`.
 
-## 風險與可能影響
-- **未授權新增/刪除作業**：若後端未阻擋，可破壞課程資料或干擾進度。
-- **題目清單外洩**：學生可透過 `new/edit` 頁面 API 取得題目 ID 與名稱。
-- **統計資訊外洩**：`stats` 頁面可取得全班成績與 `md5/role`。
-- **跨題目資訊拉取**：`scoreboard` 允許任意 `pids`，可能取得不屬於該作業的成績。
+### Risk
 
-## 修補建議
-1. **後端強制權限控管**：`POST/PUT/DELETE /homework` 必須嚴格限制為教師/TA。
-2. **限制題目清單 API**：`/problem?course=<course>` 僅允許有管理權限者查詢完整清單。
-3. **縮減 scoreboard 回傳**：移除 `md5`、`role`；必要時匿名化使用者資訊。
-4. **驗證 pids 範圍**：`scoreboard` 僅允許查詢該作業或該課程內的題目。
+- Unauthorized creation or deletion of homework: if the back end does not block it, course data can be damaged or the schedule disrupted.
+- Problem list exposure: students can get problem IDs and names through the `new` and `edit` page APIs.
+- Statistics exposure: the `stats` page returns the whole class's scores along with `md5` and `role`.
+- Cross-problem queries: because `scoreboard` accepts arbitrary `pids`, it may return scores for problems outside the homework.
 
-## 程式碼佐證（repo）
-- 前端路由
+### Recommended fixes
+
+1. Enforce authorization in the back end: `POST`, `PUT` and `DELETE /homework` must be limited to teachers and TAs.
+2. Restrict the problem list API: only users with management rights should get the full list from `/problem?course=<course>`.
+3. Trim the scoreboard response: remove `md5` and `role`, and anonymize user information where possible.
+4. Validate `pids`: `scoreboard` should only accept problems that belong to the homework or the course.
+
+### Evidence in the repository
+
+- Front-end routes
   - `new-front-end/src/pages/course/[name]/homeworks/new.vue`
   - `new-front-end/src/pages/course/[name]/homeworks/[id]/edit.vue`
   - `new-front-end/src/pages/course/[name]/homeworks/[id]/stats.vue`
-- 後端 API 與權限
+- Back-end API and authorization
   - `Back-End/model/homework.py`
   - `Back-End/mongo/homework.py`
   - `Back-End/model/course.py`
